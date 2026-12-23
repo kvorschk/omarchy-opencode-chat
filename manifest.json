@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "dorian.opencode-chat",
+  "name": "OpenCode Chat",
+  "version": "1.0.0",
+  "author": "Ryan Wolfe",
+  "description": "Quick chat panel for OpenCode sessions, with a model picker, permission prompts, and dictation.",
+  "kinds": [
+    "overlay"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "overlay": "Panel.qml"
+  }
+}
