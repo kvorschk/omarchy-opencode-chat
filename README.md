@@ -67,7 +67,7 @@ window out" binding on a default install. Any chord works — it only has to cal
 ### Option A — git clone and the install script
 
 ```bash
-git clone <this-repo-url> ~/Work/opencode-chat
+git clone https://github.com/kvorschk/omarchy-opencode-chat.git ~/Work/opencode-chat
 cd ~/Work/opencode-chat
 ./install.sh --bind
 ```
@@ -81,7 +81,7 @@ Hyprland. Without `--bind` it prints the line to add yourself.
 ### Option B — Omarchy's plugin manager
 
 ```bash
-omarchy plugin add <this-repo-url> --enable
+omarchy plugin add https://github.com/kvorschk/omarchy-opencode-chat.git --enable
 ```
 
 This clones the plugin straight into `~/.config/omarchy/plugins/dorian.opencode-chat`
