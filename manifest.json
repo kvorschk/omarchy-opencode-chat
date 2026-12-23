@@ -4,6 +4,7 @@
   "name": "OpenCode Chat",
   "version": "1.0.0",
   "author": "Ryan Wolfe",
+  "license": "MIT",
   "description": "Quick chat panel for OpenCode sessions, with a model picker, permission prompts, and dictation.",
   "kinds": [
     "overlay"

@@ -184,3 +184,7 @@ with `omarchy plugin validate .`.
 
 The plugin follows the conventions of Omarchy's own shell plugins (`qs.Ui`,
 theme tokens, `i18n/` catalogs).
+
+## License
+
+[MIT](LICENSE) © 2026 Ryan Wolfe.
