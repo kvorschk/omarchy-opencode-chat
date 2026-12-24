@@ -71,8 +71,15 @@ Item {
   property var models: []
   property bool modelsLoaded: false
   property var messages: []             // persisted transcript items
-  property var liveItems: []            // in-flight steps and tool rows
+  // In-flight step, rendered separately below the persisted list so tokens
+  // arriving do not rebuild the transcript's delegates. liveText is the only
+  // value that changes per token.
+  property string liveStepId: ""
+  property string liveText: ""
+  property bool liveThinking: false
+  property var liveTools: []            // { id, name, summary, status }
   property bool busy: false
+  property bool scrollScheduled: false
   property var permissions: []
   property string inputText: ""
   property bool followTail: true
@@ -103,18 +110,20 @@ Item {
     || root.whisperPhase === "recording" || root.whisperPhase === "stopping"
     || root.whisperPhase === "transcribing" || root.whisperPhase === "processing"
 
-  readonly property var displayItems: {
-    var items = root.messages.concat(root.liveItems)
-    if (root.busy) {
-      var hasLive = false
-      for (var i = 0; i < root.liveItems.length; i++) {
-        var kind = root.liveItems[i].kind
-        if (kind === "assistant" || kind === "tool") { hasLive = true; break }
-      }
-      if (!hasLive) items.push({ kind: "status", key: "live:status", text: strings.t("state.working") })
-    }
-    return items
-  }
+  // "Working…" shows while a turn is active and nothing live is on screen yet.
+  readonly property bool workingVisible: root.busy && root.liveText === ""
+    && !root.liveThinking && root.liveTools.length === 0
+  readonly property bool liveVisible: root.liveText !== "" || root.liveThinking
+    || root.liveTools.length > 0 || root.workingVisible
+
+  // The single line of the in-flight step: its text, or a muted placeholder.
+  readonly property string liveLine: root.liveText !== ""
+    ? root.liveText
+    : (root.liveThinking ? strings.t("state.thinking")
+      : (root.workingVisible ? strings.t("state.working") : ""))
+  readonly property bool liveLineMuted: root.liveText === ""
+
+  readonly property bool transcriptEmpty: root.messages.length === 0 && !root.liveVisible
 
   function modelRef() {
     if (root.currentSession && root.currentSession.model) return root.currentSession.model
@@ -253,7 +262,7 @@ Item {
       root.sessions = res.data && Array.isArray(res.data.data) ? res.data.data : []
       root.syncCurrentSession(true)
       if (root.currentSessionId) {
-        root.reloadMessages(false)
+        root.reloadMessages()
         root.loadPermissions()
       }
       // Resolve the model chip's name without waiting for the model picker.
@@ -297,7 +306,7 @@ Item {
         root.currentSessionId = ""
         root.currentSession = null
         root.messages = []
-        root.liveItems = []
+        root.clearLive()
         root.permissions = []
         root.busy = false
       }
@@ -310,14 +319,14 @@ Item {
     root.currentSession = null
     root.syncCurrentSession(false)
     root.messages = []
-    root.liveItems = []
+    root.clearLive()
     root.permissions = []
     root.busy = false
     root.followTail = true
     root.view = "chat"
     root.listQuery = ""
     root.listIndex = -1
-    root.reloadMessages(false)
+    root.reloadMessages()
     root.loadPermissions()
     if (focusAfter) root.focusInput()
   }
@@ -347,18 +356,37 @@ Item {
     root.patchSession(root.currentSessionId, { model: ref })
   }
 
-  function reloadMessages(clearAllLive) {
+  // Fetches the persisted transcript. `retire` names a streaming step that the
+  // reload is expected to take over: { step: "<assistantMessageID>", force }.
+  // The live footer stays on screen until the response arrives, then the
+  // persisted list replaces it in the same turn, so nothing blinks out in
+  // between. A step is only retired once the reload actually contains it
+  // (unless force is set), and never after the user has moved on to another
+  // step or session.
+  function reloadMessages(retire) {
+    var retireStep = retire && retire.step ? String(retire.step) : ""
+    var force = !!(retire && retire.force)
     var sid = root.currentSessionId
     if (!sid) {
       root.messages = []
-      if (clearAllLive) root.liveItems = []
       return
     }
     root.apiCall("GET", "/api/session/" + encodeURIComponent(sid) + "/message?order=desc&limit=60", null, function(res) {
       if (sid !== root.currentSessionId) return
       if (!res.ok) return
-      root.messages = Api.parseTranscript(res.data, root.home)
-      if (clearAllLive) root.liveItems = []
+      var items = Api.parseTranscript(res.data, root.home)
+      // Skipping an unchanged replacement keeps the ListView from rebuilding
+      // its delegates for nothing.
+      if (JSON.stringify(items) !== JSON.stringify(root.messages)) root.messages = items
+      if (retireStep && root.liveStepId === retireStep) {
+        var persisted = force
+        if (!persisted) {
+          for (var i = 0; i < items.length; i++) {
+            if (items[i].msgId === retireStep) { persisted = true; break }
+          }
+        }
+        if (persisted) root.clearLive()
+      }
       root.scheduleScroll()
     })
   }
@@ -386,7 +414,7 @@ Item {
         return
       }
       root.busy = true
-      root.reloadMessages(false)
+      root.reloadMessages()
       root.scheduleScroll()
     })
     root.focusInput()
@@ -559,22 +587,22 @@ Item {
     if (type === "session.execution.succeeded" || type === "session.execution.failed"
         || type === "session.execution.interrupted") {
       root.busy = false
-      root.liveItems = []
-      root.reloadMessages(false)
+      // The live step stays on screen until a reload brings it back as
+      // persisted history; a failed or interrupted step may never persist.
+      root.reloadMessages({ step: root.liveStepId, force: true })
       root.scheduleSessionsRefresh()
       if (type === "session.execution.failed") root.showNotice(strings.t("notice.turnFailedShort"))
       return
     }
     if (type === "session.step.started") {
       root.busy = true
-      root.ensureLiveStep(String(data.assistantMessageID || ""))
+      root.startLiveStep(String(data.assistantMessageID || ""))
       root.scheduleScroll()
       return
     }
     if (type === "session.reasoning.started" || type === "session.reasoning.delta") {
       root.busy = true
       root.setLiveThinking(String(data.assistantMessageID || ""), true)
-      root.scheduleScroll()
       return
     }
     if (type === "session.reasoning.ended") {
@@ -583,7 +611,7 @@ Item {
     }
     if (type === "session.text.started") {
       root.busy = true
-      root.ensureLiveStep(String(data.assistantMessageID || ""))
+      root.startLiveStep(String(data.assistantMessageID || ""))
       root.setLiveThinking(String(data.assistantMessageID || ""), false)
       return
     }
@@ -621,19 +649,17 @@ Item {
       return
     }
     if (type === "session.step.ended") {
-      var stepId = String(data.assistantMessageID || "")
-      root.removeLiveStep(stepId)
-      root.scheduleScroll()
-      // Pick up the persisted message (and any tool rows) from the service.
-      root.reloadMessages(false)
+      // The live step is retired only once the reload has the persisted
+      // message in hand and replaces the list in the same turn; removing it
+      // here first is what used to make the text blink out at step end.
+      root.reloadMessages({ step: String(data.assistantMessageID || "") })
       return
     }
     if (type === "session.step.failed") {
       var message = Api.eventErrorText(data)
       if (message) root.lastError = message
       root.showNotice(message ? strings.t("notice.turnFailed").arg(message) : strings.t("notice.turnFailedShort"))
-      root.removeLiveStep(String(data.assistantMessageID || ""))
-      root.reloadMessages(false)
+      root.reloadMessages({ step: String(data.assistantMessageID || ""), force: true })
       return
     }
     if (type === "session.retry.scheduled") {
@@ -643,123 +669,92 @@ Item {
     if (type === "session.idle") {
       // The idle marker is persisted with the turn; a full reload here is a
       // cheap safety net for a missed execution.succeeded.
-      if (root.busy) {
-        root.busy = false
-        root.liveItems = []
-      }
-      root.reloadMessages(false)
+      if (root.busy) root.busy = false
+      root.reloadMessages({ step: root.liveStepId, force: true })
       return
     }
   }
 
-  // ---- live step items (flat, like persisted transcript items)
+  // ---- the in-flight step
 
-  function liveStepIndex(stepId) {
-    for (var i = root.liveItems.length - 1; i >= 0; i--) {
-      var it = root.liveItems[i]
-      if (it.kind === "assistant" && it.step === stepId) return i
-    }
-    return -1
+  function clearLive() {
+    if (root.liveStepId !== "") root.liveStepId = ""
+    if (root.liveText !== "") root.liveText = ""
+    if (root.liveThinking) root.liveThinking = false
+    if (root.liveTools.length > 0) root.liveTools = []
   }
 
-  function ensureLiveStep(stepId) {
-    if (!stepId) return
-    if (root.liveStepIndex(stepId) >= 0) return
-    var next = root.liveItems.slice()
-    next.push({ kind: "assistant", key: "live:" + stepId, step: stepId, text: "", thinking: false })
-    root.liveItems = next
-  }
-
-  function patchLiveStep(stepId, fn) {
-    if (!stepId) return
-    var idx = root.liveStepIndex(stepId)
-    if (idx < 0) {
-      root.ensureLiveStep(stepId)
-      idx = root.liveStepIndex(stepId)
-      if (idx < 0) return
-    }
-    var next = root.liveItems.slice()
-    var copy = {}
-    for (var k in next[idx]) copy[k] = next[idx][k]
-    fn(copy)
-    next[idx] = copy
-    root.liveItems = next
+  function startLiveStep(stepId) {
+    if (!stepId || root.liveStepId === stepId) return
+    root.liveStepId = stepId
+    root.liveText = ""
+    root.liveThinking = false
+    if (root.liveTools.length > 0) root.liveTools = []
   }
 
   function setLiveThinking(stepId, thinking) {
-    root.patchLiveStep(stepId, function(item) {
-      if (item.thinking !== thinking) item.thinking = thinking
-    })
+    if (!stepId) return
+    if (root.liveStepId !== stepId) {
+      if (!thinking) return
+      root.startLiveStep(stepId)
+    }
+    if (root.liveThinking !== thinking) root.liveThinking = thinking
   }
 
   function appendLiveText(stepId, delta) {
-    if (!delta) return
-    root.patchLiveStep(stepId, function(item) {
-      item.text = String(item.text || "") + delta
-      item.thinking = false
-    })
+    if (!stepId || !delta) return
+    if (root.liveStepId !== stepId) root.startLiveStep(stepId)
+    // The only assignment per streamed token: one Text's binding updates and
+    // the ListView model and every other row stay untouched.
+    root.liveText = root.liveText + delta
+    if (root.liveThinking) root.liveThinking = false
   }
 
   function setLiveText(stepId, text) {
-    root.patchLiveStep(stepId, function(item) {
-      item.text = text
-      item.thinking = false
-    })
+    if (!stepId) return
+    if (root.liveStepId !== stepId) root.startLiveStep(stepId)
+    if (root.liveText !== text) root.liveText = text
+    if (root.liveThinking) root.liveThinking = false
   }
 
   function ensureLiveTool(stepId, toolId, name) {
     if (!toolId) return
-    root.ensureLiveStep(stepId)
-    for (var i = 0; i < root.liveItems.length; i++) {
-      var it = root.liveItems[i]
-      if (it.kind === "tool" && it.id === toolId) {
-        if (it.name === name) return
-        root.updateLiveTool(toolId, { name: name })
+    if (stepId && root.liveStepId !== stepId) root.startLiveStep(stepId)
+    var tools = root.liveTools
+    for (var i = 0; i < tools.length; i++) {
+      if (tools[i].id === toolId) {
+        if (tools[i].name !== name) root.updateLiveTool(toolId, { name: name })
         return
       }
     }
-    var next = root.liveItems.slice()
-    next.push({
-      kind: "tool",
-      key: "livetool:" + toolId,
-      step: stepId,
-      id: toolId,
-      name: name || "tool",
-      summary: "",
-      status: "running"
-    })
-    root.liveItems = next
+    var next = tools.slice()
+    next.push({ id: toolId, name: name || "tool", summary: "", status: "running" })
+    root.liveTools = next
   }
 
   function updateLiveTool(toolId, patch) {
     if (!toolId) return
-    for (var i = 0; i < root.liveItems.length; i++) {
-      var it = root.liveItems[i]
-      if (it.kind !== "tool" || it.id !== toolId) continue
-      var next = root.liveItems.slice()
+    for (var i = 0; i < root.liveTools.length; i++) {
+      var it = root.liveTools[i]
+      if (it.id !== toolId) continue
+      var next = root.liveTools.slice()
       var copy = {}
       for (var k in it) copy[k] = it[k]
       for (var p in patch) copy[p] = patch[p]
       next[i] = copy
-      root.liveItems = next
+      root.liveTools = next
       return
     }
-  }
-
-  function removeLiveStep(stepId) {
-    var next = []
-    for (var i = 0; i < root.liveItems.length; i++) {
-      var it = root.liveItems[i]
-      if (it.step !== stepId) next.push(it)
-    }
-    root.liveItems = next
   }
 
   // ------------------------------------------------------------- scrolling
 
   function scheduleScroll() {
-    if (!root.followTail) return
+    // At most one pin-to-bottom per event loop turn, however fast tokens come.
+    if (!root.followTail || root.scrollScheduled) return
+    root.scrollScheduled = true
     Qt.callLater(function() {
+      root.scrollScheduled = false
       if (root.followTail && root.opened && root.view === "chat" && transcript.visible) transcript.positionViewAtEnd()
     })
   }
@@ -989,25 +984,6 @@ Item {
   }
 
   // -------------------------------------------------------- transcript UI
-
-  function itemHasAssistantLine(d) {
-    if (!d) return false
-    if (d.kind === "status") return true
-    if (d.kind !== "assistant") return false
-    return !!d.text || !!d.thinking
-  }
-
-  function assistantLineText(d) {
-    if (!d) return ""
-    if (d.kind === "status") return String(d.text || "")
-    if (d.text) return String(d.text)
-    return d.thinking ? strings.t("state.thinking") : ""
-  }
-
-  function assistantLineMuted(d) {
-    if (!d) return true
-    return d.kind === "status" || !d.text
-  }
 
   function toolLineText(d) {
     if (!d) return ""
@@ -1596,9 +1572,9 @@ Item {
           ListView {
             id: transcript
             anchors.fill: parent
-            visible: root.view === "chat" && root.serviceOk && root.displayItems.length > 0
+            visible: root.view === "chat" && root.serviceOk && !root.transcriptEmpty
             clip: true
-            model: root.displayItems
+            model: root.messages
             spacing: Style.space(9)
             boundsBehavior: Flickable.StopAtBounds
             reuseItems: false
@@ -1656,16 +1632,15 @@ Item {
                   }
                 }
 
-                // Assistant text, thinking placeholder and working status.
+                // Assistant text.
                 Text {
-                  visible: root.itemHasAssistantLine(msgRoot.modelData)
+                  visible: msgRoot.modelData.kind === "assistant"
                   width: parent.width
                   textFormat: Text.PlainText
-                  text: root.assistantLineText(msgRoot.modelData)
-                  color: root.assistantLineMuted(msgRoot.modelData) ? root.mutedForeground : root.foreground
+                  text: msgRoot.modelData.kind === "assistant" ? String(msgRoot.modelData.text || "") : ""
+                  color: root.foreground
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.body
-                  font.italic: root.assistantLineMuted(msgRoot.modelData)
                   wrapMode: Text.Wrap
                   lineHeight: 1.14
                 }
@@ -1683,6 +1658,53 @@ Item {
                 }
               }
             }
+
+            // The in-flight step. It lives outside the model so a streamed
+            // token only reflows this one Text instead of rebuilding every
+            // delegate in the transcript, and so it can hand over to the
+            // persisted message without a blank frame.
+            footer: Item {
+              id: liveFooter
+              readonly property int gap: Style.space(9)
+              width: transcript.width
+              height: root.liveVisible
+                ? liveCol.height + (root.messages.length > 0 ? gap : 0) : 0
+
+              Column {
+                id: liveCol
+                y: root.messages.length > 0 ? liveFooter.gap : 0
+                width: parent.width
+                spacing: Style.spacing.xs
+
+                Repeater {
+                  model: root.liveTools
+
+                  delegate: Text {
+                    required property var modelData
+                    width: liveCol.width
+                    textFormat: Text.PlainText
+                    text: root.toolLineText(modelData)
+                    color: modelData.status === "error" ? Commons.Color.urgent : root.mutedForeground
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.bodySmall
+                    elide: Text.ElideRight
+                  }
+                }
+
+                Text {
+                  visible: root.liveLine !== ""
+                  width: liveCol.width
+                  textFormat: Text.PlainText
+                  text: root.liveLine
+                  color: root.liveLineMuted ? root.mutedForeground : root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.body
+                  font.italic: root.liveLineMuted
+                  wrapMode: Text.Wrap
+                  lineHeight: 1.14
+                }
+              }
+            }
           }
 
           // Empty states for the chat view.
@@ -1690,7 +1712,7 @@ Item {
             anchors.centerIn: parent
             width: Math.min(parent.width - Style.space(40), Style.space(300))
             spacing: Style.spacing.lg
-            visible: root.view === "chat" && root.serviceOk && root.displayItems.length === 0
+            visible: root.view === "chat" && root.serviceOk && root.transcriptEmpty
 
             Text {
               width: parent.width

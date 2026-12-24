@@ -72,10 +72,17 @@ test("parseTranscript flattens user, assistant text and tools in order", () => {
   assert.equal(items[1].name, "shell")
   assert.equal(items[1].summary, "ls")
   assert.equal(items[1].status, "done")
+  assert.equal(items[1].msgId, "m2")
   assert.equal(items[2].text, "Done.")
+  assert.equal(items[2].msgId, "m2")
+  assert.equal(items[0].msgId, "m1")
   // Empty and malformed input never throws.
   assert.deepEqual(api.parseTranscript(null, "/home/d"), [])
   assert.deepEqual(api.parseTranscript({ data: [null, {}, { type: "assistant", content: [null] }] }, "/home/d"), [])
+  // Entries without an id still get a stable key and an empty msgId.
+  const noId = api.parseTranscript({ data: [{ type: "user", text: "hi" }] }, "/home/d")
+  assert.equal(noId[0].key, "u0")
+  assert.equal(noId[0].msgId, "")
 })
 
 test("relativeTime", () => {

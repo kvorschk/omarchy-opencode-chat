@@ -124,17 +124,20 @@ function parseTranscript(response, home) {
   for (var i = 0; i < list.length; i++) {
     var msg = list[i]
     if (!msg || typeof msg !== "object") continue
+    // msgId is the assistant message id (the stream's assistantMessageID);
+    // the panel uses it to tell when a streaming step has been persisted.
+    var msgId = String(msg.id || "")
     if (msg.type === "user") {
       var userText = typeof msg.text === "string" ? msg.text : ""
       if (!userText) continue
-      items.push({ kind: "user", key: String(msg.id || ("u" + i)), text: userText })
+      items.push({ kind: "user", key: String(msg.id || ("u" + i)), msgId: msgId, text: userText })
     } else if (msg.type === "assistant") {
       var parts = Array.isArray(msg.content) ? msg.content : []
       for (var j = 0; j < parts.length; j++) {
         var part = parts[j]
         if (!part || typeof part !== "object") continue
         if (part.type === "text" && typeof part.text === "string" && part.text) {
-          items.push({ kind: "assistant", key: String(msg.id || ("a" + i)) + ":" + j, text: part.text })
+          items.push({ kind: "assistant", key: msgId + ":" + j, msgId: msgId, text: part.text })
         } else if (part.type === "tool") {
           var state = part.state && typeof part.state === "object" ? part.state : {}
           var status = "done"
@@ -142,7 +145,8 @@ function parseTranscript(response, home) {
           else if (state.status && state.status !== "completed") status = "running"
           items.push({
             kind: "tool",
-            key: String(msg.id || ("a" + i)) + ":tool:" + String(part.id || j),
+            key: msgId + ":tool:" + String(part.id || j),
+            msgId: msgId,
             name: toolRowName(part.name),
             summary: toolSummary(part.name, state.input, home),
             status: status
